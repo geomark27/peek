@@ -1,0 +1,29 @@
+{
+  "name": "peek-notes",
+  "displayName": "Peek Notes",
+  "description": "See beyond the code. Muestra notas Markdown de .peek/ al pasar el mouse sobre [[ID]].",
+  "version": "0.0.1",
+  "license": "ISC",
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "type": "commonjs",
+  "scripts": {
+    "build": "tsc -p ."
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/vscode": "1.91.0",
+    "typescript": "^7.0.2"
+  }
+}
