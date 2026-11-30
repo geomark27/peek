@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -6,8 +7,10 @@ import {
   DiagnosticSeverity,
   DidChangeConfigurationNotification,
   DidChangeWatchedFilesNotification,
+  LSPErrorCodes,
   MarkupKind,
   ProposedFeatures,
+  ResponseError,
   TextDocuments,
   TextDocumentSyncKind,
   type CodeAction,
@@ -15,10 +18,12 @@ import {
   type DocumentLink,
   type Hover,
   type InitializeResult,
+  type WorkspaceEdit,
 } from 'vscode-languageserver/node';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { noteExists, notePath, readNote } from './notes';
-import { findReferenceAt, findReferencesInText } from './references';
+import { findReferenceAt, findReferencesInText, isValidId } from './references';
+import { findFilesContaining } from './search';
 import { loadTemplate, renderTemplate, summaryAfter, today } from './template';
 
 const MISSING_NOTE = 'peek.missing-note';
@@ -49,6 +54,11 @@ let hasConfigurationCapability = false;
 let hasDynamicConfigurationRegistration = false;
 let hasDynamicWatchedFilesRegistration = false;
 let hasShowDocument = false;
+let hasPrepareRename = false;
+// Para renombrar el .md hace falta que el editor acepte operaciones de archivo en un WorkspaceEdit.
+let hasRenameFileEdits = false;
+// Anotaciones con `needsConfirmation`: el editor muestra los cambios antes de aplicarlos.
+let hasChangeAnnotations = false;
 let initNotesDirectory: string | undefined;
 
 // Carpeta de notas ya resuelta por raíz. Se vacía cuando cambia la configuración.
@@ -63,6 +73,10 @@ connection.onInitialize((params): InitializeResult => {
   hasDynamicConfigurationRegistration = workspaceCapabilities?.didChangeConfiguration?.dynamicRegistration === true;
   hasDynamicWatchedFilesRegistration = workspaceCapabilities?.didChangeWatchedFiles?.dynamicRegistration === true;
   hasShowDocument = params.capabilities.window?.showDocument?.support === true;
+  hasPrepareRename = params.capabilities.textDocument?.rename?.prepareSupport === true;
+  const workspaceEdit = workspaceCapabilities?.workspaceEdit;
+  hasRenameFileEdits = workspaceEdit?.documentChanges === true && (workspaceEdit.resourceOperations ?? []).includes('rename');
+  hasChangeAnnotations = workspaceEdit?.changeAnnotationSupport !== undefined;
 
   const options = params.initializationOptions as { notesDirectory?: unknown } | undefined;
   initNotesDirectory = asDirectory(options?.notesDirectory);
@@ -78,6 +92,8 @@ connection.onInitialize((params): InitializeResult => {
       codeActionProvider: { codeActionKinds: [CodeActionKind.QuickFix] },
       // Comando que el editor ejecuta tras crear la nota, para abrirla.
       executeCommandProvider: { commands: [OPEN_NOTE_COMMAND] },
+      // F2 sobre [[ID]]: renombra el ID en todo el proyecto y el archivo de la nota.
+      renameProvider: hasPrepareRename ? { prepareProvider: true } : true,
     },
     serverInfo: { name: 'peek-server' },
   };
@@ -360,6 +376,153 @@ connection.onCodeAction(async ({ textDocument, context }): Promise<CodeAction[]>
     });
   }
   return actions;
+});
+
+// ---------------------------------------------------------------------------------------------
+// Renombrar (F2): [[VIEJO]] → [[NUEVO]] en todo el proyecto y VIEJO.md → NUEVO.md.
+// ---------------------------------------------------------------------------------------------
+
+const RENAME_ANNOTATION = 'peek.rename';
+
+/** Referencia bajo el cursor, con su documento y raíz. */
+function referenceAtPosition(uri: string, position: { line: number; character: number }) {
+  const document = documents.get(uri);
+  const root = workspaceRootFor(uri);
+  if (!document || !root) {
+    return undefined;
+  }
+  const lineText = document.getText({
+    start: { line: position.line, character: 0 },
+    end: { line: position.line + 1, character: 0 },
+  });
+  const ref = findReferenceAt(lineText, position.character);
+  return ref ? { root, ref } : undefined;
+}
+
+// Solo se puede renombrar sobre un [[ID]]. Se selecciona el ID sin los corchetes.
+// Devolver null deja que otro proveedor (p. ej. el de TypeScript) atienda F2 fuera de [[ID]].
+connection.onPrepareRename(({ textDocument, position }) => {
+  const found = referenceAtPosition(textDocument.uri, position);
+  if (!found) {
+    return null;
+  }
+  const { ref } = found;
+  return {
+    range: {
+      start: { line: position.line, character: ref.start + 2 },
+      end: { line: position.line, character: ref.end - 2 },
+    },
+    placeholder: ref.id,
+  };
+});
+
+connection.onRenameRequest(async ({ textDocument, position, newName }): Promise<WorkspaceEdit | null> => {
+  const found = referenceAtPosition(textDocument.uri, position);
+  if (!found) {
+    return null;
+  }
+  const { root, ref } = found;
+  const oldId = ref.id;
+  // Se aceptan también los corchetes por si el usuario los escribe: [[NUEVO-01]] → NUEVO-01.
+  const newId = newName.trim().replace(/^\[\[/, '').replace(/\]\]$/, '');
+
+  if (!isValidId(newId)) {
+    throw new ResponseError(
+      LSPErrorCodes.RequestFailed,
+      `"${newName}" no es un ID válido: usa letras y números separados por guiones, p. ej. AFORO-M2-03.`,
+    );
+  }
+  if (newId === oldId) {
+    return null;
+  }
+  if (!hasRenameFileEdits) {
+    throw new ResponseError(LSPErrorCodes.RequestFailed, 'Este editor no permite que Peek renombre archivos.');
+  }
+
+  const notesDirectory = await notesDirectoryFor(root);
+  const oldFile = notePath(notesDirectory, oldId);
+  const newFile = notePath(notesDirectory, newId);
+  // Si solo cambian mayúsculas, en un disco que no las distingue "ya existe" sería el mismo archivo.
+  if (oldId.toLowerCase() !== newId.toLowerCase() && (await noteExists(newFile))) {
+    throw new ResponseError(
+      LSPErrorCodes.RequestFailed,
+      `Ya existe ${displayPath(root, newFile)}. Elige otro ID o une las notas a mano.`,
+    );
+  }
+
+  // Archivos con la referencia: los del disco (git grep) y los abiertos con cambios sin guardar.
+  // Se indexa por ruta en disco: la URI de un documento abierto puede codificar distinto que
+  // pathToFileURL, y un mismo archivo no debe recibir la edición dos veces.
+  const needle = `[[${oldId}]]`;
+  const uriByPath = new Map<string, string>();
+  for (const file of await findFilesContaining(root.path, needle)) {
+    uriByPath.set(file, pathToFileURL(file).href);
+  }
+  for (const document of documents.all()) {
+    if (workspaceRootFor(document.uri)?.uri === root.uri && document.getText().includes(needle)) {
+      uriByPath.set(fileURLToPath(document.uri), document.uri);
+    }
+  }
+  const uris = [...uriByPath.values()];
+
+  const annotationId = hasChangeAnnotations ? RENAME_ANNOTATION : undefined;
+  const documentChanges: NonNullable<WorkspaceEdit['documentChanges']> = [];
+  let referenceCount = 0;
+
+  for (const uri of uris.sort()) {
+    const open = documents.get(uri);
+    let text: string;
+    try {
+      text = open ? open.getText() : await readFile(fileURLToPath(uri), 'utf8');
+    } catch {
+      continue;
+    }
+    const refs = findReferencesInText(text).filter((r) => r.id === oldId);
+    if (refs.length === 0) {
+      continue;
+    }
+    referenceCount += refs.length;
+    documentChanges.push({
+      // Con versión, el editor rechaza la edición si el archivo cambió desde que se calculó.
+      textDocument: { uri, version: open ? open.version : null },
+      edits: refs.map((r) => ({
+        range: { start: { line: r.line, character: r.start + 2 }, end: { line: r.line, character: r.end - 2 } },
+        newText: newId,
+        ...(annotationId ? { annotationId } : {}),
+      })),
+    });
+  }
+
+  // El renombrado del .md va al final: si la nota se cita a sí misma, primero se edita su texto.
+  const renamesNote = await noteExists(oldFile);
+  if (renamesNote) {
+    documentChanges.push({
+      kind: 'rename',
+      oldUri: pathToFileURL(oldFile).href,
+      newUri: pathToFileURL(newFile).href,
+      ...(annotationId ? { annotationId } : {}),
+    });
+  }
+
+  const fileCount = documentChanges.length - (renamesNote ? 1 : 0);
+  const noteChange = renamesNote
+    ? ` y renombrar ${displayPath(root, oldFile)} → ${path.basename(newFile)}`
+    : ' (la nota no existe, solo se cambian las referencias)';
+
+  return {
+    documentChanges,
+    ...(annotationId
+      ? {
+          changeAnnotations: {
+            [annotationId]: {
+              label: `Peek: [[${oldId}]] → [[${newId}]]`,
+              description: `${referenceCount} referencia(s) en ${fileCount} archivo(s)${noteChange}`,
+              needsConfirmation: true,
+            },
+          },
+        }
+      : {}),
+  };
 });
 
 connection.onExecuteCommand(async ({ command, arguments: args }) => {

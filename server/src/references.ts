@@ -1,6 +1,13 @@
 // Referencia a una nota: [[ID]] con al menos un guion, p. ej. [[AFORO-M2-03]] o [[PEEK-7f3a]].
 const REFERENCE = /\[\[([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)\]\]/g;
 
+const VALID_ID = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/;
+
+/** ¿Es un ID válido? Letras y números separados por guiones, con al menos un guion. */
+export function isValidId(id: string): boolean {
+  return VALID_ID.test(id);
+}
+
 export interface Reference {
   id: string;
   /** Columna donde empieza `[[`. */
