@@ -5,10 +5,9 @@
     "module": "nodenext",
     "moduleResolution": "nodenext",
     "types": ["node", "vscode"],
-    "rootDir": "src",
-    "outDir": "out",
+    // Solo verifica tipos; el .js lo genera esbuild (esbuild.js).
+    "noEmit": true,
     "strict": true,
-    "sourceMap": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },

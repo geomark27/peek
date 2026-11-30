@@ -1,0 +1,7 @@
+# Todo lo que no sea necesario en tiempo de ejecución queda fuera del .vsix.
+# Lo que sí entra: package.json, README.md y dist/ (cliente + servidor empaquetados).
+**
+!package.json
+!README.md
+!dist/extension.js
+!dist/server.js

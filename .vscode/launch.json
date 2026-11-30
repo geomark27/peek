@@ -9,10 +9,7 @@
         "--extensionDevelopmentPath=${workspaceFolder}/vscode",
         "${workspaceFolder}/fixtures/demo"
       ],
-      "outFiles": [
-        "${workspaceFolder}/vscode/out/**/*.js",
-        "${workspaceFolder}/server/out/**/*.js"
-      ],
+      "outFiles": ["${workspaceFolder}/vscode/dist/**/*.js"],
       "preLaunchTask": "peek: build"
     }
   ]

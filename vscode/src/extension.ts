@@ -10,9 +10,9 @@ import {
 let client: LanguageClient | undefined;
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  // En desarrollo, el servidor se toma ya compilado de la carpeta hermana server/.
-  // Al empaquetar el .vsix (Fase 5) se copiará dentro de la extensión.
-  const serverModule = path.join(context.extensionPath, '..', 'server', 'out', 'server.js');
+  // esbuild deja el servidor empaquetado junto al cliente (vscode/dist/server.js),
+  // tanto con F5 como dentro del .vsix.
+  const serverModule = context.asAbsolutePath(path.join('dist', 'server.js'));
 
   const serverOptions: ServerOptions = {
     run: { module: serverModule, transport: TransportKind.stdio },

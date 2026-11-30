@@ -3,7 +3,13 @@
   "displayName": "Peek Notes",
   "description": "See beyond the code. Muestra notas Markdown de .peek/ al pasar el mouse sobre [[ID]].",
   "version": "0.0.1",
+  "publisher": "geomark27",
   "license": "ISC",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/geomark27/peek.git",
+    "directory": "vscode"
+  },
   "engines": {
     "vscode": "^1.91.0"
   },
@@ -13,7 +19,7 @@
   "activationEvents": [
     "onStartupFinished"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
   "contributes": {
     "configuration": {
       "title": "Peek Notes",
@@ -29,7 +35,10 @@
   },
   "type": "commonjs",
   "scripts": {
-    "build": "tsc -p ."
+    "typecheck": "tsc -p . && tsc -p ../server --noEmit",
+    "build": "node esbuild.js",
+    "vscode:prepublish": "npm run typecheck && node esbuild.js --production",
+    "package": "vsce package --no-dependencies --skip-license"
   },
   "dependencies": {
     "vscode-languageclient": "^12.0.0"
@@ -37,6 +46,8 @@
   "devDependencies": {
     "@types/node": "^24.19.4",
     "@types/vscode": "1.91.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   }
 }
