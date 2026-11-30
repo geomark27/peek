@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  CodeActionKind,
   createConnection,
   DiagnosticSeverity,
   DidChangeConfigurationNotification,
@@ -9,6 +10,7 @@ import {
   ProposedFeatures,
   TextDocuments,
   TextDocumentSyncKind,
+  type CodeAction,
   type Diagnostic,
   type DocumentLink,
   type Hover,
@@ -17,6 +19,10 @@ import {
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { noteExists, notePath, readNote } from './notes';
 import { findReferenceAt, findReferencesInText } from './references';
+import { loadTemplate, renderTemplate, summaryAfter, today } from './template';
+
+const MISSING_NOTE = 'peek.missing-note';
+const OPEN_NOTE_COMMAND = 'peek.openNote';
 
 // Valor por defecto de `peek.notesDirectory`, relativo a la raíz de cada carpeta del workspace.
 const DEFAULT_NOTES_DIRECTORY = '.peek';
@@ -42,6 +48,7 @@ let workspaceRoots: WorkspaceRoot[] = [];
 let hasConfigurationCapability = false;
 let hasDynamicConfigurationRegistration = false;
 let hasDynamicWatchedFilesRegistration = false;
+let hasShowDocument = false;
 let initNotesDirectory: string | undefined;
 
 // Carpeta de notas ya resuelta por raíz. Se vacía cuando cambia la configuración.
@@ -55,6 +62,7 @@ connection.onInitialize((params): InitializeResult => {
   hasConfigurationCapability = workspaceCapabilities?.configuration === true;
   hasDynamicConfigurationRegistration = workspaceCapabilities?.didChangeConfiguration?.dynamicRegistration === true;
   hasDynamicWatchedFilesRegistration = workspaceCapabilities?.didChangeWatchedFiles?.dynamicRegistration === true;
+  hasShowDocument = params.capabilities.window?.showDocument?.support === true;
 
   const options = params.initializationOptions as { notesDirectory?: unknown } | undefined;
   initNotesDirectory = asDirectory(options?.notesDirectory);
@@ -66,6 +74,10 @@ connection.onInitialize((params): InitializeResult => {
       hoverProvider: true,
       // resolveProvider: false → el destino de cada enlace se envía completo desde el inicio.
       documentLinkProvider: { resolveProvider: false },
+      // Bombilla (Ctrl+.) sobre el aviso de nota faltante: "Crear nota".
+      codeActionProvider: { codeActionKinds: [CodeActionKind.QuickFix] },
+      // Comando que el editor ejecuta tras crear la nota, para abrirla.
+      executeCommandProvider: { commands: [OPEN_NOTE_COMMAND] },
     },
     serverInfo: { name: 'peek-server' },
   };
@@ -177,7 +189,10 @@ connection.onHover(async ({ textDocument, position }): Promise<Hover | null> => 
   const shown = displayPath(root, file);
   try {
     const content = await readNote(file);
-    return markdown(content ?? `⚠️ **Nota no encontrada:** \`${shown}\``, range);
+    return markdown(
+      content ?? `⚠️ **Nota no encontrada:** \`${shown}\`\n\nUsa la acción rápida **Crear nota** para crearla con la plantilla.`,
+      range,
+    );
   } catch (err) {
     connection.console.error(`No se pudo leer ${shown}: ${String(err)}`);
     return markdown(`⚠️ **No se pudo leer** \`${shown}\`: ${String(err)}`, range);
@@ -264,7 +279,7 @@ async function validate(uri: string): Promise<void> {
         range: { start: { line: ref.line, character: ref.start }, end: { line: ref.line, character: ref.end } },
         message: `Nota no encontrada: ${displayPath(root, notePath(notesDirectory, ref.id))}`,
         source: 'peek',
-        code: 'peek.missing-note',
+        code: MISSING_NOTE,
       });
     }
   }
@@ -284,6 +299,73 @@ documents.onDidClose(({ document }) => {
   clearTimeout(pendingValidations.get(document.uri));
   pendingValidations.delete(document.uri);
   void connection.sendDiagnostics({ uri: document.uri, diagnostics: [] });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Acción rápida "Crear nota": crea <carpeta de notas>/ID.md con la plantilla y la abre.
+// ---------------------------------------------------------------------------------------------
+
+connection.onCodeAction(async ({ textDocument, context }): Promise<CodeAction[]> => {
+  const document = documents.get(textDocument.uri);
+  const root = workspaceRootFor(textDocument.uri);
+  if (!document || !root) {
+    return [];
+  }
+
+  const notesDirectory = await notesDirectoryFor(root);
+  const actions: CodeAction[] = [];
+  const offered = new Set<string>();
+
+  for (const diagnostic of context.diagnostics) {
+    if (diagnostic.source !== 'peek' || diagnostic.code !== MISSING_NOTE) {
+      continue;
+    }
+    // Se vuelve a leer la línea: el aviso puede venir de una versión anterior del documento.
+    const { line, character } = diagnostic.range.start;
+    const lineText = document.getText({ start: { line, character: 0 }, end: { line: line + 1, character: 0 } });
+    const ref = findReferenceAt(lineText, character);
+    if (!ref || offered.has(ref.id)) {
+      continue;
+    }
+    const file = notePath(notesDirectory, ref.id);
+    if (await noteExists(file)) {
+      continue;
+    }
+    offered.add(ref.id);
+
+    const uri = pathToFileURL(file).href;
+    const content = renderTemplate(await loadTemplate(notesDirectory), {
+      id: ref.id,
+      resumen: summaryAfter(lineText, ref),
+      fecha: today(),
+    });
+
+    actions.push({
+      title: `Crear nota ${displayPath(root, file)}`,
+      kind: CodeActionKind.QuickFix,
+      diagnostics: [diagnostic],
+      isPreferred: true,
+      edit: {
+        documentChanges: [
+          // Sin overwrite ni ignoreIfExists: si el archivo apareció mientras tanto, la edición falla
+          // en lugar de pisarlo o de pegarle la plantilla encima.
+          { kind: 'create', uri },
+          {
+            textDocument: { uri, version: null },
+            edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: content }],
+          },
+        ],
+      },
+      command: hasShowDocument ? { title: 'Abrir nota', command: OPEN_NOTE_COMMAND, arguments: [uri] } : undefined,
+    });
+  }
+  return actions;
+});
+
+connection.onExecuteCommand(async ({ command, arguments: args }) => {
+  if (command === OPEN_NOTE_COMMAND && typeof args?.[0] === 'string') {
+    await connection.window.showDocument({ uri: args[0], takeFocus: true });
+  }
 });
 
 documents.listen(connection);
