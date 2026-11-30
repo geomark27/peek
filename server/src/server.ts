@@ -1,17 +1,18 @@
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   createConnection,
   MarkupKind,
   ProposedFeatures,
   TextDocuments,
   TextDocumentSyncKind,
+  type DocumentLink,
   type Hover,
   type InitializeResult,
 } from 'vscode-languageserver/node';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { notePath, readNote } from './notes';
-import { findReferenceAt } from './references';
+import { findReferenceAt, findReferences } from './references';
 
 // Relativa a la raíz del workspace. En la Fase 5 se leerá del setting `peek.notesDirectory`.
 const NOTES_DIRECTORY = '.peek';
@@ -34,6 +35,8 @@ connection.onInitialize((params): InitializeResult => {
       // Incremental: el editor envía solo los cambios, no el archivo completo.
       textDocumentSync: TextDocumentSyncKind.Incremental,
       hoverProvider: true,
+      // resolveProvider: false → el destino de cada enlace se envía completo desde el inicio.
+      documentLinkProvider: { resolveProvider: false },
     },
     serverInfo: { name: 'peek-server' },
   };
@@ -88,6 +91,36 @@ connection.onHover(async ({ textDocument, position }): Promise<Hover | null> => 
     connection.console.error(`No se pudo leer ${relativePath}: ${String(err)}`);
     return markdown(`⚠️ **No se pudo leer** \`${relativePath}\`: ${String(err)}`, range);
   }
+});
+
+// Ctrl/Cmd + clic sobre [[ID]] abre .peek/ID.md. Se enlaza aunque la nota no exista todavía:
+// el editor pide los enlaces de nuevo solo cuando cambia el documento, así que filtrar por
+// existencia dejaría sin enlace una nota creada después.
+connection.onDocumentLinks(({ textDocument }): DocumentLink[] => {
+  const document = documents.get(textDocument.uri);
+  const root = workspaceRootFor(textDocument.uri);
+  if (!document || !root) {
+    return [];
+  }
+
+  const text = document.getText();
+  if (!text.includes('[[')) {
+    return [];
+  }
+
+  const notesDirectory = path.join(root, NOTES_DIRECTORY);
+  const links: DocumentLink[] = [];
+  // LSP acepta \n, \r\n y \r como fin de línea.
+  text.split(/\r\n|\r|\n/).forEach((lineText, line) => {
+    for (const ref of findReferences(lineText)) {
+      links.push({
+        range: { start: { line, character: ref.start }, end: { line, character: ref.end } },
+        target: pathToFileURL(notePath(notesDirectory, ref.id)).href,
+        tooltip: `Abrir ${NOTES_DIRECTORY}/${ref.id}.md`,
+      });
+    }
+  });
+  return links;
 });
 
 documents.listen(connection);
