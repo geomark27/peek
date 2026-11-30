@@ -14,6 +14,19 @@
     "onStartupFinished"
   ],
   "main": "./out/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Peek Notes",
+      "properties": {
+        "peek.notesDirectory": {
+          "type": "string",
+          "default": ".peek",
+          "scope": "resource",
+          "markdownDescription": "Carpeta de las notas, relativa a la raíz de cada carpeta del workspace. `[[ID]]` se resuelve a `<carpeta>/ID.md`."
+        }
+      }
+    }
+  },
   "type": "commonjs",
   "scripts": {
     "build": "tsc -p ."
