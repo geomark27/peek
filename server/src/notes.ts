@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 
 /**
@@ -8,6 +8,15 @@ import * as path from 'node:path';
  */
 export function notePath(notesDirectory: string, id: string): string {
   return path.join(notesDirectory, `${id}.md`);
+}
+
+/** ¿Existe la nota como archivo? Cualquier error (no existe, sin permiso…) cuenta como "no". */
+export async function noteExists(file: string): Promise<boolean> {
+  try {
+    return (await stat(file)).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /** Contenido de la nota, o `undefined` si el archivo no existe. Otros errores se propagan. */

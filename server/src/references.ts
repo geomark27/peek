@@ -18,6 +18,20 @@ export function findReferences(lineText: string): Reference[] {
   return refs;
 }
 
+export interface LocatedReference extends Reference {
+  /** Línea (base 0) donde está la referencia. */
+  line: number;
+}
+
+/** Todas las referencias de un texto completo, con su línea. */
+export function findReferencesInText(text: string): LocatedReference[] {
+  if (!text.includes('[[')) {
+    return [];
+  }
+  // LSP acepta \n, \r\n y \r como fin de línea.
+  return text.split(/\r\n|\r|\n/).flatMap((lineText, line) => findReferences(lineText).map((ref) => ({ ...ref, line })));
+}
+
 /** La referencia bajo el cursor, si la hay. */
 export function findReferenceAt(lineText: string, character: number): Reference | undefined {
   return findReferences(lineText).find((ref) => character >= ref.start && character < ref.end);

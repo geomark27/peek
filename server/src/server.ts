@@ -2,18 +2,21 @@ import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   createConnection,
+  DiagnosticSeverity,
   DidChangeConfigurationNotification,
+  DidChangeWatchedFilesNotification,
   MarkupKind,
   ProposedFeatures,
   TextDocuments,
   TextDocumentSyncKind,
+  type Diagnostic,
   type DocumentLink,
   type Hover,
   type InitializeResult,
 } from 'vscode-languageserver/node';
 import { TextDocument } from 'vscode-languageserver-textdocument';
-import { notePath, readNote } from './notes';
-import { findReferenceAt, findReferences } from './references';
+import { noteExists, notePath, readNote } from './notes';
+import { findReferenceAt, findReferencesInText } from './references';
 
 // Valor por defecto de `peek.notesDirectory`, relativo a la raíz de cada carpeta del workspace.
 const DEFAULT_NOTES_DIRECTORY = '.peek';
@@ -38,6 +41,7 @@ let workspaceRoots: WorkspaceRoot[] = [];
 // `initializationOptions` o el valor por defecto.
 let hasConfigurationCapability = false;
 let hasDynamicConfigurationRegistration = false;
+let hasDynamicWatchedFilesRegistration = false;
 let initNotesDirectory: string | undefined;
 
 // Carpeta de notas ya resuelta por raíz. Se vacía cuando cambia la configuración.
@@ -50,6 +54,7 @@ connection.onInitialize((params): InitializeResult => {
   const workspaceCapabilities = params.capabilities.workspace;
   hasConfigurationCapability = workspaceCapabilities?.configuration === true;
   hasDynamicConfigurationRegistration = workspaceCapabilities?.didChangeConfiguration?.dynamicRegistration === true;
+  hasDynamicWatchedFilesRegistration = workspaceCapabilities?.didChangeWatchedFiles?.dynamicRegistration === true;
 
   const options = params.initializationOptions as { notesDirectory?: unknown } | undefined;
   initNotesDirectory = asDirectory(options?.notesDirectory);
@@ -71,10 +76,23 @@ connection.onInitialized(() => {
   if (hasConfigurationCapability && hasDynamicConfigurationRegistration) {
     void connection.client.register(DidChangeConfigurationNotification.type, undefined);
   }
+  // Pedir al editor que avise cuando se cree, cambie o borre un .md, para que el aviso de
+  // "nota no encontrada" desaparezca al crear la nota. Se vigila cualquier .md (no solo la
+  // carpeta de notas) porque `peek.notesDirectory` puede cambiar y variar por carpeta.
+  if (hasDynamicWatchedFilesRegistration) {
+    void connection.client.register(DidChangeWatchedFilesNotification.type, {
+      watchers: [{ globPattern: '**/*.md' }],
+    });
+  }
 });
 
 connection.onDidChangeConfiguration(() => {
   notesDirectoryCache.clear();
+  revalidateAll();
+});
+
+connection.onDidChangeWatchedFiles(() => {
+  revalidateAll();
 });
 
 /** Un valor de configuración válido como carpeta: string no vacío. */
@@ -176,25 +194,96 @@ connection.onDocumentLinks(async ({ textDocument }): Promise<DocumentLink[]> => 
     return [];
   }
 
-  const text = document.getText();
-  if (!text.includes('[[')) {
+  const refs = findReferencesInText(document.getText());
+  if (refs.length === 0) {
     return [];
   }
 
   const notesDirectory = await notesDirectoryFor(root);
-  const links: DocumentLink[] = [];
-  // LSP acepta \n, \r\n y \r como fin de línea.
-  text.split(/\r\n|\r|\n/).forEach((lineText, line) => {
-    for (const ref of findReferences(lineText)) {
-      const file = notePath(notesDirectory, ref.id);
-      links.push({
-        range: { start: { line, character: ref.start }, end: { line, character: ref.end } },
-        target: pathToFileURL(file).href,
-        tooltip: `Abrir ${displayPath(root, file)}`,
+  return refs.map((ref) => {
+    const file = notePath(notesDirectory, ref.id);
+    return {
+      range: { start: { line: ref.line, character: ref.start }, end: { line: ref.line, character: ref.end } },
+      target: pathToFileURL(file).href,
+      tooltip: `Abrir ${displayPath(root, file)}`,
+    };
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Diagnósticos: aviso (warning) en cada [[ID]] cuya nota no existe.
+// ---------------------------------------------------------------------------------------------
+
+// Espera tras la última edición antes de revisar, para no hacerlo en cada tecla.
+const VALIDATION_DELAY_MS = 200;
+const pendingValidations = new Map<string, NodeJS.Timeout>();
+
+function scheduleValidation(uri: string): void {
+  clearTimeout(pendingValidations.get(uri));
+  pendingValidations.set(
+    uri,
+    setTimeout(() => {
+      pendingValidations.delete(uri);
+      void validate(uri);
+    }, VALIDATION_DELAY_MS),
+  );
+}
+
+function revalidateAll(): void {
+  for (const document of documents.all()) {
+    scheduleValidation(document.uri);
+  }
+}
+
+async function validate(uri: string): Promise<void> {
+  const document = documents.get(uri);
+  const root = workspaceRootFor(uri);
+  if (!document || !root) {
+    return;
+  }
+  const version = document.version;
+  const refs = findReferencesInText(document.getText());
+
+  const diagnostics: Diagnostic[] = [];
+  if (refs.length > 0) {
+    const notesDirectory = await notesDirectoryFor(root);
+    // Una sola consulta al disco por ID, aunque se repita en el archivo.
+    const ids = [...new Set(refs.map((ref) => ref.id))];
+    const existing = new Set<string>();
+    await Promise.all(
+      ids.map(async (id) => {
+        if (await noteExists(notePath(notesDirectory, id))) {
+          existing.add(id);
+        }
+      }),
+    );
+
+    for (const ref of refs.filter((r) => !existing.has(r.id))) {
+      diagnostics.push({
+        severity: DiagnosticSeverity.Warning,
+        range: { start: { line: ref.line, character: ref.start }, end: { line: ref.line, character: ref.end } },
+        message: `Nota no encontrada: ${displayPath(root, notePath(notesDirectory, ref.id))}`,
+        source: 'peek',
+        code: 'peek.missing-note',
       });
     }
-  });
-  return links;
+  }
+
+  // Si el documento cambió o se cerró mientras se revisaba el disco, este resultado ya no vale.
+  if (documents.get(uri)?.version !== version) {
+    return;
+  }
+  void connection.sendDiagnostics({ uri, version, diagnostics });
+}
+
+// Se dispara al abrir el documento y en cada cambio.
+documents.onDidChangeContent(({ document }) => scheduleValidation(document.uri));
+
+// Al cerrar, limpiar sus avisos para que no queden en el panel de Problemas.
+documents.onDidClose(({ document }) => {
+  clearTimeout(pendingValidations.get(document.uri));
+  pendingValidations.delete(document.uri);
+  void connection.sendDiagnostics({ uri: document.uri, diagnostics: [] });
 });
 
 documents.listen(connection);
